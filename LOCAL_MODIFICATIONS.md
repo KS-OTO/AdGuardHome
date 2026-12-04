@@ -17,7 +17,6 @@
   - `handleAuthenticatedUser`：已认证用户访问自定义路径也重定向到 `/`
   - `handleLogout`：登出后重定向到自定义路径
 - `internal/home/auth.go` — 将 `LoginPath` 配置传入认证中间件
-- `internal/home/authglinet.go` — 适配上游 `isPublicResource` 签名
 - `internal/home/authhttp_internal_test.go` — `TestAuthMiddlewareDefault_customLoginPath*` 回归测试
 
 ### 上游 workflow 禁用
@@ -27,10 +26,11 @@
 ### 本地构建修复
 
 - `client_v2/webpack.common.js` — 用 `fileURLToPath(import.meta.url)` 计算 `__dirname`，修复 Windows 宿主机上 `/D:/...` 路径拼接错误（上游仅在 Linux docker 中构建前端，未暴露此问题）
+- `client_v2/vitest.config.ts` — Windows 上将 `vite-plugin-solid` 的虚拟模块 `/@solid-refresh` 解析到真实运行时文件，避免 Vitest 4 转成 `file:///@solid-refresh` 后 `fileURLToPath` 因缺少盘符而报错
 
 ### 上游自动同步
 
-- `.github/workflows/sync-upstream.yml` — 每天自动同步上游仓库更新，冲突时创建 PR
+- `.github/workflows/sync-upstream.yml` — 每周一 UTC 4:00 自动同步上游仓库更新，冲突时创建 PR
 
 ## 配置示例
 
@@ -50,9 +50,9 @@ GitHub Actions 每周一 UTC 4:00 自动从上游拉取更新并合并。如有�
 ### 重新编译
 
 ```bash
-# 安装前端依赖并构建
-cd client && npm ci && npm run build-prod && cd ..
+# 安装前端依赖并构建（新 UI 目录为 client_v2）
+cd client_v2 && npm ci && npm run build-prod && cd ..
 
-# 编译 Linux 二进制
+# 编译 Linux 二进制（Go 版本以 go.mod 为准）
 GOOS=linux GOARCH=amd64 go build -o AdGuardHome_linux_amd64 -ldflags "-s -w" .
 ```

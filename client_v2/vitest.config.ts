@@ -7,8 +7,24 @@ import { getAliasesFromTsconfig } from './scripts/tsconfig-aliases.js';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
+// On Windows, Vitest converts the plugin's virtual "/@solid-refresh" id to
+// "file:///@solid-refresh", which fileURLToPath rejects because it lacks
+// a drive letter.  Resolve the virtual module to the real runtime file before
+// vite-plugin-solid can return its bare path.
+const solidRefreshRuntime = {
+    name: 'solid-refresh-windows-path',
+    enforce: 'pre',
+    resolveId(id) {
+        if (id === '/@solid-refresh') {
+            return path.resolve(rootDir, 'node_modules/solid-refresh/dist/solid-refresh.mjs');
+        }
+
+        return null;
+    },
+};
+
 export default defineConfig({
-    plugins: [solid()],
+    plugins: process.platform === 'win32' ? [solidRefreshRuntime, solid()] : [solid()],
     resolve: {
         conditions: ['development', 'browser'],
         // Force Vite to use a single solid-js instance across all deps,
