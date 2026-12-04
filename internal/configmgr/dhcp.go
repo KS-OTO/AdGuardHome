@@ -18,12 +18,14 @@ type DHCPConfig struct {
 	Conf6 *DHCPv6Config `yaml:"dhcpv6"`
 
 	// InterfaceName is the name of the network interface the DHCP server
-	// listens on.
+	// listens on.  It must be a valid network interface name if Enabled is
+	// true.
 	InterfaceName string `yaml:"interface_name"`
 
 	// LocalDomainName is the domain name used for DHCP hosts.  For example, a
 	// DHCP client with the hostname "myhost" can be addressed as "myhost.lan"
-	// when LocalDomainName is "lan".
+	// when LocalDomainName is "lan".  It must be a valid domain name if it is
+	// not empty.
 	//
 	// TODO(e.burkov):  Probably, remove this field.  See the TODO on
 	// [dhcpd.Interface.Enabled].
@@ -60,6 +62,8 @@ type DHCPv4Config struct {
 	//
 	// Option with IP data (only 1 IP is supported):
 	//     DEC_CODE ip IP_ADDR
+	//
+	// It must not be mutated after the configuration is loaded.
 	Options []string `yaml:"options"`
 
 	// ICMPTimeout is the time in milliseconds to wait for an ICMP reply during
@@ -74,7 +78,7 @@ type DHCPv4Config struct {
 type DHCPv6Config struct {
 	// RangeStart is the first IPv6 address of the dynamic lease range.  The
 	// last allowed IP address ends with the 0xff byte.
-	RangeStart net.IP `yaml:"range_start"`
+	RangeStart netip.Addr `yaml:"range_start"`
 
 	// LeaseDuration is the duration of lease in seconds.
 	LeaseDuration uint32 `yaml:"lease_duration"`
@@ -99,12 +103,19 @@ func (c *DHCPConfig) Validate() (err error) {
 		return nil
 	}
 
-	// TODO(d.kolyshev):  Add validations.
+	// TODO(a.garipov):  Consider unconditional validation.
+	var errs []error
+	if c.Conf4 != nil && c.Conf4.RangeStart.IsValid() {
+		errs = validate.Append(errs, "dhcpv4", c.Conf4)
+	}
 
-	return errors.Join(
-		errors.Annotate(c.Conf4.Validate(), "dhcpv4: %w"),
-		errors.Annotate(c.Conf6.Validate(), "dhcpv6: %w"),
-	)
+	if c.Conf6 != nil && c.Conf6.RangeStart.IsValid() {
+		errs = validate.Append(errs, "dhcpv6", c.Conf6)
+	}
+
+	// TODO(d.kolyshev):  Add more validations.
+
+	return errors.Join(errs...)
 }
 
 // type check
@@ -117,22 +128,22 @@ func (c *DHCPv4Config) Validate() (err error) {
 	}
 
 	var errs []error
-	gatewayIP, err := ensureV4(c.GatewayIP, "address")
+	gatewayIP, err := ensureIPv4(c.GatewayIP)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("gateway_ip: %w", err))
 	}
 
-	subnetMask, err := ensureV4(c.SubnetMask, "subnet mask")
+	subnetMask, err := ensureIPv4(c.SubnetMask)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("subnet_mask: %w", err))
 	}
 
-	rangeStart, err := ensureV4(c.RangeStart, "address")
+	rangeStart, err := ensureIPv4(c.RangeStart)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("range_start: %w", err))
 	}
 
-	rangeEnd, err := ensureV4(c.RangeEnd, "address")
+	rangeEnd, err := ensureIPv4(c.RangeEnd)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("range_end: %w", err))
 	}
@@ -188,12 +199,12 @@ func (c *DHCPv4Config) validateRange(
 	return nil
 }
 
-// ensureV4 returns an unmapped version of ip.  An error is returned if the
+// ensureIPv4 returns an unmapped version of ip.  An error is returned if the
 // passed ip is not an IPv4.
-func ensureV4(ip netip.Addr, kind string) (ip4 netip.Addr, err error) {
+func ensureIPv4(ip netip.Addr) (ip4 netip.Addr, err error) {
 	ip4 = ip.Unmap()
 	if !ip4.IsValid() || !ip4.Is4() {
-		return netip.Addr{}, fmt.Errorf("%v is not an IPv4 %s", ip, kind)
+		return netip.Addr{}, fmt.Errorf("%q is not an IPv4", ip)
 	}
 
 	return ip4, nil
@@ -204,6 +215,12 @@ var _ validate.Interface = (*DHCPv6Config)(nil)
 
 // Validate implements the [validate.Interface] interface for *DHCPv6Config.
 func (c *DHCPv6Config) Validate() (err error) {
-	// TODO(d.kolyshev):  Add validations.
+	if c == nil {
+		return errors.ErrNoValue
+	}
+
+	// TODO(f.setrakov): Validate [DHCPv6Config.RangeStart] using
+	// [aghnet.IsIPv6].
+
 	return nil
 }

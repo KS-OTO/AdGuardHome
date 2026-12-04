@@ -4,6 +4,7 @@ import intl from 'panel/common/intl';
 import { Checkbox } from 'panel/common/controls/Checkbox';
 import { SwitchGroup } from 'panel/common/ui/SettingsGroup';
 import { clientFormState, updateClientFormField } from 'panel/stores/clientForm';
+import { useInitClientFormFromRoute } from 'panel/hooks/useInitClientFormFromRoute';
 import {
     SAFE_SEARCH_PROVIDERS,
     SAFE_SEARCH_PROVIDER_KEYS,
@@ -16,6 +17,8 @@ import { ClientsHeader } from '../ClientsHeader';
 import s from './Protection.module.pcss';
 
 export const Protection = () => {
+    useInitClientFormFromRoute();
+
     const disabled = createMemo(() => clientFormState.use_global_settings);
 
     const handleToggle = (field: keyof typeof clientFormState) => (e: Event) => {
@@ -108,24 +111,6 @@ export const Protection = () => {
                         )}
                     </For>
                 </SwitchGroup>
-
-                <h2 class={cn(theme.layout.subtitle, theme.title.h5, theme.title.h4_tablet)}>
-                    {intl.getMessage('clients_logs_and_statistics')}
-                </h2>
-
-                <SwitchGroup
-                    id="ignore-querylog"
-                    title={intl.getMessage('clients_dont_log')}
-                    checked={clientFormState.ignore_querylog}
-                    onChange={handleToggle('ignore_querylog')}
-                />
-
-                <SwitchGroup
-                    id="ignore-statistics"
-                    title={intl.getMessage('clients_dont_collect_stats')}
-                    checked={clientFormState.ignore_statistics}
-                    onChange={handleToggle('ignore_statistics')}
-                />
             </div>
         </div>
     );

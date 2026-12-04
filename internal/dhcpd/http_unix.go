@@ -18,6 +18,7 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/aghalg"
 	"github.com/AdguardTeam/AdGuardHome/internal/aghhttp"
 	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
+	"github.com/AdguardTeam/AdGuardHome/internal/configmgr"
 	"github.com/AdguardTeam/AdGuardHome/internal/dhcpsvc"
 	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/golibs/log"
@@ -28,9 +29,9 @@ import (
 
 type v4ServerConfJSON struct {
 	GatewayIP     netip.Addr `json:"gateway_ip"`
-	SubnetMask    netip.Addr `json:"subnet_mask"`
 	RangeStart    netip.Addr `json:"range_start"`
 	RangeEnd      netip.Addr `json:"range_end"`
+	SubnetMask    netip.Addr `json:"subnet_mask"`
 	LeaseDuration uint32     `json:"lease_duration"`
 }
 
@@ -59,19 +60,19 @@ func v6JSONToServerConf(j *v6ServerConfJSON) V6ServerConf {
 	}
 
 	return V6ServerConf{
-		RangeStart:    j.RangeStart.AsSlice(),
+		RangeStart:    j.RangeStart,
 		LeaseDuration: j.LeaseDuration,
 	}
 }
 
 // dhcpStatusResponse is the response for /control/dhcp/status endpoint.
 type dhcpStatusResponse struct {
-	IfaceName    string          `json:"interface_name"`
-	V4           V4ServerConf    `json:"v4"`
-	V6           V6ServerConf    `json:"v6"`
-	Leases       []*leaseDynamic `json:"leases"`
-	StaticLeases []*leaseStatic  `json:"static_leases"`
-	Enabled      bool            `json:"enabled"`
+	IfaceName    string            `json:"interface_name"`
+	V4           *v4ServerConfJSON `json:"v4"`
+	V6           *v6ServerConfJSON `json:"v6"`
+	Leases       []*leaseDynamic   `json:"leases"`
+	StaticLeases []*leaseStatic    `json:"static_leases"`
+	Enabled      bool              `json:"enabled"`
 }
 
 // leaseStatic is the JSON form of static DHCP lease.
@@ -139,16 +140,29 @@ func leasesToDynamic(leases []*dhcpsvc.Lease) (dynamic []*leaseDynamic) {
 	return dynamic
 }
 
+// handleDHCPStatus is the handler for the GET /control/dhcp/status HTTP API.
 func (s *server) handleDHCPStatus(w http.ResponseWriter, r *http.Request) {
+	dc4 := &configmgr.DHCPv4Config{}
+	s.srv4.WriteDiskConfig4(dc4)
+
+	dc6 := &configmgr.DHCPv6Config{}
+	s.srv6.WriteDiskConfig6(dc6)
+
 	status := &dhcpStatusResponse{
 		Enabled:   s.conf.Enabled,
 		IfaceName: s.conf.InterfaceName,
-		V4:        V4ServerConf{},
-		V6:        V6ServerConf{},
+		V4: &v4ServerConfJSON{
+			GatewayIP:     dc4.GatewayIP,
+			RangeStart:    dc4.RangeStart,
+			RangeEnd:      dc4.RangeEnd,
+			SubnetMask:    dc4.SubnetMask,
+			LeaseDuration: dc4.LeaseDuration,
+		},
+		V6: &v6ServerConfJSON{
+			RangeStart:    dc6.RangeStart,
+			LeaseDuration: dc6.LeaseDuration,
+		},
 	}
-
-	s.srv4.WriteDiskConfig4(&status.V4)
-	s.srv6.WriteDiskConfig6(&status.V6)
 
 	leases := s.Leases()
 	slices.SortFunc(leases, func(a, b *dhcpsvc.Lease) (res int) {
@@ -178,7 +192,7 @@ func (s *server) handleDHCPStatus(w http.ResponseWriter, r *http.Request) {
 func (s *server) enableDHCP(ctx context.Context, ifaceName string) (code int, err error) {
 	var hasStaticIP bool
 	cmdCons := s.conf.CommandConstructor
-	hasStaticIP, err = aghnet.IfaceHasStaticIP(ctx, cmdCons, ifaceName)
+	hasStaticIP, err = aghnet.IfaceHasStaticIP(ctx, s.conf.Logger, cmdCons, ifaceName)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			// ErrPermission may happen here on Linux systems where AdGuard Home
@@ -247,23 +261,24 @@ func (s *server) handleDHCPSetConfigV4(
 	v4Conf.Logger = s.conf.Logger.With("ip_version", "4")
 
 	// Set the default values for the fields not configurable via web API.
-	c4 := &V4ServerConf{
-		notify:      s.onNotify,
+	c4 := &configmgr.DHCPv4Config{
 		ICMPTimeout: s.conf.Conf4.ICMPTimeout,
 		Options:     s.conf.Conf4.Options,
 	}
 
 	s.srv4.WriteDiskConfig4(c4)
-	v4Conf.notify = c4.notify
+
+	v4Conf.notify = s.onNotify
 	v4Conf.ICMPTimeout = c4.ICMPTimeout
 	v4Conf.Options = c4.Options
 
-	srv4, err := v4Create(v4Conf)
+	srv4, err := newV4Server(v4Conf)
 
 	return srv4, srv4.enabled(), err
 }
 
 func (s *server) handleDHCPSetConfigV6(
+	ctx context.Context,
 	conf *dhcpServerConfigJSON,
 ) (srv6 DHCPServer, enabled bool, err error) {
 	if conf.V6 == nil {
@@ -272,8 +287,10 @@ func (s *server) handleDHCPSetConfigV6(
 
 	v6Conf := v6JSONToServerConf(conf.V6)
 	v6Conf.Enabled = conf.Enabled == aghalg.NBTrue
-	if len(v6Conf.RangeStart) == 0 {
+	if !aghnet.IsIPv6(v6Conf.RangeStart) {
 		v6Conf.Enabled = false
+
+		s.conf.Logger.WarnContext(ctx, "given dhcpv6 range_start is not a valid ipv6; disabling dhcpv6")
 	}
 
 	// Don't overwrite the RA/SLAAC settings from the config file.
@@ -288,20 +305,23 @@ func (s *server) handleDHCPSetConfigV6(
 	v6Conf.Logger = s.conf.Logger.With("ip_version", "6")
 	v6Conf.notify = s.onNotify
 
-	srv6, err = v6Create(v6Conf)
+	srv6, err = newV6Server(v6Conf)
 
 	return srv6, enabled, err
 }
 
 // createServers returns DHCPv4 and DHCPv6 servers created from the provided
 // configuration conf.
-func (s *server) createServers(conf *dhcpServerConfigJSON) (srv4, srv6 DHCPServer, err error) {
+func (s *server) createServers(
+	ctx context.Context,
+	conf *dhcpServerConfigJSON,
+) (srv4, srv6 DHCPServer, err error) {
 	srv4, v4Enabled, err := s.handleDHCPSetConfigV4(conf)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bad dhcpv4 configuration: %w", err)
 	}
 
-	srv6, v6Enabled, err := s.handleDHCPSetConfigV6(conf)
+	srv6, v6Enabled, err := s.handleDHCPSetConfigV6(ctx, conf)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bad dhcpv6 configuration: %w", err)
 	}
@@ -338,7 +358,7 @@ func (s *server) handleDHCPSetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	srv4, srv6, err := s.createServers(conf)
+	srv4, srv6, err := s.createServers(ctx, conf)
 	if err != nil {
 		aghhttp.ErrorAndLog(ctx, l, r, w, http.StatusBadRequest, "%s", err)
 
@@ -569,10 +589,6 @@ func (s *server) handleDHCPFindActiveServer(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 	l := s.conf.Logger
 
-	if aghhttp.WriteTextPlainDeprecated(ctx, l, w, r) {
-		return
-	}
-
 	req := &findActiveServerReq{}
 	err := json.NewDecoder(r.Body).Decode(req)
 	if err != nil {
@@ -605,7 +621,7 @@ func (s *server) handleDHCPFindActiveServer(w http.ResponseWriter, r *http.Reque
 	}
 
 	cmdCons := s.conf.CommandConstructor
-	if isStaticIP, serr := aghnet.IfaceHasStaticIP(ctx, cmdCons, ifaceName); serr != nil {
+	if isStaticIP, serr := aghnet.IfaceHasStaticIP(ctx, l, cmdCons, ifaceName); serr != nil {
 		result.V4.StaticIP.Static = "error"
 		result.V4.StaticIP.Error = serr.Error()
 	} else if !isStaticIP {
@@ -760,14 +776,14 @@ func (s *server) handleReset(w http.ResponseWriter, r *http.Request) {
 		ICMPTimeout:   DefaultDHCPTimeoutICMP,
 		notify:        s.onNotify,
 	}
-	s.srv4, _ = v4Create(v4conf)
+	s.srv4, _ = newV4Server(v4conf)
 
 	v6conf := V6ServerConf{
 		Logger:        s.conf.Logger.With("ip_version", "6"),
 		LeaseDuration: DefaultDHCPLeaseTTL,
 		notify:        s.onNotify,
 	}
-	s.srv6, _ = v6Create(v6conf)
+	s.srv6, _ = newV6Server(v6conf)
 
 	s.conf.ConfModifier.Apply(ctx)
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
+	"github.com/AdguardTeam/AdGuardHome/internal/configmgr"
 	"github.com/AdguardTeam/AdGuardHome/internal/dhcpsvc"
 	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/golibs/log"
@@ -38,35 +39,43 @@ type v6Server struct {
 	ipAddrs    [256]byte
 }
 
-// WriteDiskConfig4 - write configuration
-func (s *v6Server) WriteDiskConfig4(c *V4ServerConf) {
+// WriteDiskConfig4 implements the [DHCPServer] interface for *v6Server.
+func (s *v6Server) WriteDiskConfig4(_ *configmgr.DHCPv4Config) {
+	// Do nothing.
 }
 
-// WriteDiskConfig6 - write configuration
-func (s *v6Server) WriteDiskConfig6(c *V6ServerConf) {
-	*c = s.conf
+// WriteDiskConfig6 implements the [DHCPServer] interface for *v6Server.
+func (s *v6Server) WriteDiskConfig6(dc *configmgr.DHCPv6Config) {
+	dc.RangeStart = s.conf.RangeStart
+	dc.LeaseDuration = s.conf.LeaseDuration
+	dc.RASLAACOnly = s.conf.RASLAACOnly
+	dc.RAAllowSLAAC = s.conf.RAAllowSLAAC
 }
 
-// Return TRUE if IP address is within range [start..0xff]
-func ip6InRange(start, ip net.IP) bool {
-	if len(start) != 16 {
+// ip6InRange returns true if ip is within range [start..0xff].
+func ip6InRange(start, ip net.IP) (ok bool) {
+	if len(start) != 16 || len(ip) != 16 {
 		return false
 	}
+
 	//lint:ignore SA1021 TODO(e.burkov): Ignore this for now, think about
 	// using masks.
 	if !bytes.Equal(start[:15], ip[:15]) {
 		return false
 	}
+
 	return start[15] <= ip[15]
 }
 
 // HostByIP implements the [Interface] interface for *v6Server.
 func (s *v6Server) HostByIP(ip netip.Addr) (host string) {
+	now := time.Now()
+
 	s.leasesLock.Lock()
 	defer s.leasesLock.Unlock()
 
 	for _, l := range s.leases {
-		if l.IP == ip {
+		if l.IP == ip && (l.IsStatic || l.Expiry.After(now)) {
 			return l.Hostname
 		}
 	}
@@ -76,11 +85,13 @@ func (s *v6Server) HostByIP(ip netip.Addr) (host string) {
 
 // IPByHost implements the [Interface] interface for *v6Server.
 func (s *v6Server) IPByHost(host string) (ip netip.Addr) {
+	now := time.Now()
+
 	s.leasesLock.Lock()
 	defer s.leasesLock.Unlock()
 
 	for _, l := range s.leases {
-		if l.Hostname == host {
+		if l.Hostname == host && (l.IsStatic || l.Expiry.After(now)) {
 			return l.IP
 		}
 	}
@@ -395,9 +406,8 @@ func (s *v6Server) reserveLease(mac net.HardwareAddr) *dhcpsvc.Lease {
 }
 
 func (s *v6Server) commitDynamicLease(l *dhcpsvc.Lease) {
-	l.Expiry = time.Now().Add(s.conf.leaseTime)
-
 	s.leasesLock.Lock()
+	l.Expiry = time.Now().Add(s.conf.leaseTime)
 	s.conf.notify(LeaseChangedDBStore)
 	s.leasesLock.Unlock()
 	s.conf.notify(LeaseChangedAdded)
@@ -802,8 +812,8 @@ func (s *v6Server) Stop() (err error) {
 	return nil
 }
 
-// Create DHCPv6 server
-func v6Create(conf V6ServerConf) (DHCPServer, error) {
+// newV6Server creates a new IPv6 DHCP server.
+func newV6Server(conf V6ServerConf) (srv DHCPServer, err error) {
 	s := &v6Server{}
 	s.conf = conf
 
@@ -811,10 +821,16 @@ func v6Create(conf V6ServerConf) (DHCPServer, error) {
 		return s, nil
 	}
 
-	s.conf.ipStart = conf.RangeStart
-	if s.conf.ipStart == nil || s.conf.ipStart.To16() == nil {
-		return s, fmt.Errorf("dhcpv6: invalid range-start IP: %s", conf.RangeStart)
+	if !conf.RangeStart.IsValid() {
+		return s, fmt.Errorf("dhcpv6: invalid range-start ip: %s", conf.RangeStart)
 	}
+
+	if !aghnet.IsIPv6(conf.RangeStart) {
+		return s, fmt.Errorf("dhcpv6: range-start is not an ipv6 address")
+	}
+
+	ipStart := conf.RangeStart.As16()
+	s.conf.ipStart = ipStart[:]
 
 	if conf.LeaseDuration == 0 {
 		s.conf.leaseTime = timeutil.Day

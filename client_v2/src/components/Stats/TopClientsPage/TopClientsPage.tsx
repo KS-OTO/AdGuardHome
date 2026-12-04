@@ -125,6 +125,8 @@ export const TopClientsPage = () => {
             header: { text: intl.getMessage('name_table_header') },
             accessor: (row) => row.info?.name || row.name,
             sortable: true,
+            // An unnamed client is known only by its IP address.
+            sortFn: sortIpOrString,
             render: (_v, row) => (
                 <TruncatedText
                     text={row.info?.name || '—'}
@@ -297,7 +299,9 @@ export const TopClientsPage = () => {
     const filterPill = (
         <button
             type="button"
-            class={cn(s.filterPill, showOnlyBlocked() && s.filterPillActive)}
+            class={cn(s.filterPill, theme.text.t3, {
+                [s.filterPillActive]: showOnlyBlocked(),
+            })}
             data-testid="stats-show-blocked-button"
             aria-pressed={showOnlyBlocked()}
             onClick={() => setShowOnlyBlocked((value) => !value)}

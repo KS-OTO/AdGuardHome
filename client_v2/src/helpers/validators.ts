@@ -7,10 +7,10 @@ import {
     R_URL_REQUIRES_PROTOCOL,
     UNSAFE_PORTS,
     R_CLIENT_ID,
+    R_HOSTNAME_LABEL,
     R_DOMAIN,
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH,
-    R_HOSTNAME,
     UINT32_RANGE,
     MAX_HOSTNAME_LENGTH,
 } from './constants';
@@ -328,10 +328,7 @@ export const validateClientsPerLine = (value: string): string | undefined =>
     validatePerLine(
         value,
         (line) =>
-            R_IPV4.test(line) ||
-            isValidIpv6(line) ||
-            isValidCidr(line) ||
-            R_CLIENT_ID.test(line),
+            R_IPV4.test(line) || isValidIpv6(line) || isValidCidr(line) || R_CLIENT_ID.test(line),
     );
 
 /**
@@ -478,26 +475,6 @@ export const validateRewriteNotExists = (
 };
 
 /**
- * Validates that the domain and answer are not the same value.
- *
- * @example validateRewriteNotSame("example.com", "example.com")
- *          // "You can't rewrite to the same domain or wildcard"
- * @example validateRewriteNotSame("example.com", "192.168.1.1")
- *          // undefined (valid)
- */
-export const validateRewriteNotSame = (domain: string, answer: string): ValidationResult => {
-    if (!domain || !answer) {
-        return undefined;
-    }
-
-    if (domain.toLowerCase() === answer.toLowerCase()) {
-        return intl.getMessage('dns_rewrite_same');
-    }
-
-    return undefined;
-};
-
-/**
  * Validates an absolute file path or URL format.
  *
  * @example validatePath("/usr/local/bin")      // undefined (valid)
@@ -544,26 +521,43 @@ export const validateIpv4InCidr = (
     return undefined;
 };
 
-const utf8StringLength = (value: string): number => {
-    const encoder = new TextEncoder();
-    const view = encoder.encode(value);
-
-    return view.length;
-};
+/**
+ * Counts Unicode code points, the unit the backend uses for the minimum
+ * password length (`utf8.RuneCountInString`).
+ */
+const codePointLength = (value: string): number => Array.from(value).length;
 
 /**
- * Validates password length. Returns "true" (react-hook-form convention)
- * if invalid, NOT an i18n string.
+ * Counts UTF-8 bytes, the unit bcrypt uses for its 72-byte password limit.
+ */
+const utf8StringLength = (value: string): number => new TextEncoder().encode(value).length;
+
+/** Whether the value has at least {@link MIN_PASSWORD_LENGTH} code points. */
+export const hasPasswordMinLength = (value: string): boolean =>
+    codePointLength(value) >= MIN_PASSWORD_LENGTH;
+
+/** Which password length limit a value breaks. */
+export type PasswordLengthError = 'too_short' | 'too_long';
+
+/**
+ * Validates password length: at least {@link MIN_PASSWORD_LENGTH} code points
+ * and at most {@link MAX_PASSWORD_LENGTH} UTF-8 bytes.  Returns which limit is
+ * broken, or `undefined` if the value fits.
  *
- * @example validatePasswordLength("short")      // true (too short)
+ * @example validatePasswordLength("short")      // "too_short"
  * @example validatePasswordLength("longenough") // undefined (valid)
  */
-export const validatePasswordLength = (value?: string): boolean | undefined => {
-    if (value) {
-        const length = utf8StringLength(value);
-        if (length < MIN_PASSWORD_LENGTH || length > MAX_PASSWORD_LENGTH) {
-            return true;
-        }
+export const validatePasswordLength = (value?: string): PasswordLengthError | undefined => {
+    if (!value) {
+        return undefined;
+    }
+
+    if (!hasPasswordMinLength(value)) {
+        return 'too_short';
+    }
+
+    if (utf8StringLength(value) > MAX_PASSWORD_LENGTH) {
+        return 'too_long';
     }
 
     return undefined;
@@ -660,16 +654,24 @@ export const validateIdentifier = (
 };
 
 /**
- * Regex matching a hostname that consists only of digits.
+ * Regex matching a hostname label that consists only of digits.
  */
 const R_ALL_DIGITS = /^[0-9]+$/;
 
 /**
  * Validates a hostname format.  Empty values are considered valid.
  *
+ * Follows the backend's `netutil.ValidateHostname`: the value is lowercased
+ * first, as the backend's `normalizeHostname` does, then every dot-separated
+ * label must be a valid hostname label and the last label must contain at
+ * least one non-digit.  Internationalized names are rejected, since the
+ * backend punycodes them and this form does no IDN conversion.
+ *
  * @example validateHostname("my-router")          // undefined (valid)
+ * @example validateHostname("test.server")        // undefined (valid)
+ * @example validateHostname("MyRouter.Home")      // undefined (valid)
  * @example validateHostname("")                   // undefined (empty = valid)
- * @example validateHostname("123")                // "Use numbers …" (all-numeric)
+ * @example validateHostname("123")                // "Use numbers …" (all-numeric last label)
  * @example validateHostname("-")                  // "Use numbers …" (only hyphens)
  * @example validateHostname("-host")              // "Use numbers …" (starts with hyphen)
  */
@@ -682,12 +684,10 @@ export const validateHostname = (value?: string): ValidationResult => {
         return intl.getMessage('form_error_hostname_length', { max: MAX_HOSTNAME_LENGTH });
     }
 
-    if (
-        !R_HOSTNAME.test(value) ||
-        R_ALL_DIGITS.test(value) ||
-        value.startsWith('-') ||
-        value.endsWith('-')
-    ) {
+    const labels = value.toLowerCase().split('.');
+    const lastLabel = labels[labels.length - 1];
+
+    if (!labels.every((label) => R_HOSTNAME_LABEL.test(label)) || R_ALL_DIGITS.test(lastLabel)) {
         return intl.getMessage('form_error_hostname_format');
     }
 
@@ -769,7 +769,7 @@ export const validateHostnameNotDuplicate =
     (value) => {
         if (
             value &&
-            value !== editHostname &&
+            value.toLowerCase() !== editHostname?.toLowerCase() &&
             existingLeases.some(
                 (lease) => lease.hostname && lease.hostname.toLowerCase() === value.toLowerCase(),
             )
@@ -779,8 +779,22 @@ export const validateHostnameNotDuplicate =
         return undefined;
     };
 
-export const validateBetween = (value: number, min: number, max: number): string | undefined => {
-    if (value < min || value > max) {
+/**
+ * Validates that a value is within the inclusive range.  When `integer` is
+ * true, non-integer values are rejected as well.
+ */
+export const validateBetween = (
+    value: number,
+    min: number,
+    max: number,
+    options?: { integer?: boolean },
+): string | undefined => {
+    if (
+        !Number.isFinite(value) ||
+        value < min ||
+        value > max ||
+        (options?.integer && !Number.isInteger(value))
+    ) {
         return intl.getMessage('form_value_value_from_error', {
             min_value: min.toLocaleString(),
             max_value: max.toLocaleString(),
@@ -826,18 +840,19 @@ export const validateMinValue = (value: number, min: number): string | undefined
 };
 
 /**
- * Validates the client DNS cache size.
- * Callers should gate on `upstreams_cache_enabled` before invoking.
- * Returns undefined if valid, or an i18n error message string if invalid.
+ * Validates a DNS cache size.  The value is only checked when `enabled` is
+ * true: it must be greater than zero and within the uint32 range.
+ *
+ * Used for both the per-client upstream cache and the global DNS cache.
  *
  * @param size - The cache size in bytes
- * @param enabled - Whether per-client upstream caching is enabled
+ * @param enabled - Whether the cache the size belongs to is enabled
  *
- * @example validateCacheSize(0, true)         // error ("must be greater than zero")
- * @example validateCacheSize('', true)        // error ("must be greater than zero")
- * @example validateCacheSize(1000, true)      // undefined (valid)
+ * @example validateCacheSize(0, true)          // error ("must be greater than zero")
+ * @example validateCacheSize('', true)         // error ("must be greater than zero")
+ * @example validateCacheSize(1000, true)       // undefined (valid)
  * @example validateCacheSize(4294967296, true) // error (exceeds UINT32_MAX)
- * @example validateCacheSize(0, false)        // undefined (no validation when disabled)
+ * @example validateCacheSize(0, false)         // undefined (no validation when disabled)
  */
 export const validateCacheSize = (size: number | string, enabled: boolean): ValidationResult => {
     if (!enabled) {
@@ -847,5 +862,5 @@ export const validateCacheSize = (size: number | string, enabled: boolean): Vali
     if (Number.isNaN(num) || num === 0) {
         return intl.getMessage('cache_config_size_validation');
     }
-    return validateBetween(num, 1, UINT32_RANGE.MAX);
+    return validateBetween(num, 1, UINT32_RANGE.MAX, { integer: true });
 };

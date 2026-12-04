@@ -65,6 +65,10 @@ const (
 	// lease.
 	testLease4HostnameExpired = "expired4"
 
+	// testLease4HostnameRenewing is the test hostname for a renewing DHCPv4
+	// lease.
+	testLease4HostnameRenewing = "renewing4"
+
 	// testLease6HostnameUnknown is the test hostname for an unknown DHCPv6
 	// lease.
 	testLease6HostnameUnknown = "unknown6"
@@ -78,6 +82,10 @@ const (
 	// testLease6HostnameExpired is the test hostname for an expired DHCPv6
 	// lease.
 	testLease6HostnameExpired = "expired6"
+
+	// testLease6HostnameRenewing is the test hostname for a renewing DHCPv6
+	// lease.
+	testLease6HostnameRenewing = "renewing6"
 )
 
 const (
@@ -151,6 +159,8 @@ var (
 		Enabled:       true,
 		Clock:         testClock,
 		RangeStart:    netip.MustParseAddr(testRangeStartV6Str),
+		RangeEnd:      netip.MustParseAddr("2001:db8::ff"),
+		SubnetPrefix:  netip.MustParsePrefix("2001:db8::/64"),
 		LeaseDuration: testLeaseTTL,
 		RAAllowSLAAC:  true,
 		RASLAACOnly:   true,
@@ -200,6 +210,8 @@ var testInterfaceConf = map[string]*dhcpsvc.InterfaceConfig{
 			Enabled:       true,
 			Clock:         timeutil.SystemClock{},
 			RangeStart:    netip.MustParseAddr(testAnotherRangeStartV6Str),
+			RangeEnd:      netip.MustParseAddr("2001:db9::ff"),
+			SubnetPrefix:  netip.MustParsePrefix("2001:db9::/64"),
 			LeaseDuration: testLeaseTTL,
 			RAAllowSLAAC:  true,
 			RASLAACOnly:   true,
@@ -225,6 +237,10 @@ var (
 
 	// testHWAnother is the test MAC address for a lease with another IP.
 	testHWAnother = net.HardwareAddr{0x00, 0x00, 0x5E, 0x00, 0x53, 0x05}
+
+	// testHWRenewing is the test MAC address for a client holding a valid
+	// dynamic lease that expires earlier than a full lease TTL.
+	testHWRenewing = net.HardwareAddr{0x00, 0x00, 0x5E, 0x00, 0x53, 0x06}
 )
 
 // IPv4 addresses for tests.
@@ -242,6 +258,10 @@ var (
 
 	// testIPv4Expired is the test IP address for a known expired lease.
 	testIPv4Expired = netip.MustParseAddr("192.0.2.103")
+
+	// testIPv4Renewing is the test IP address for a lease that is about to be
+	// renewed.
+	testIPv4Renewing = netip.MustParseAddr("192.0.2.104")
 
 	// testIPv4OtherSubnet is the test IP address for a client on another
 	// subnet.
@@ -267,6 +287,10 @@ var (
 	// testIPv6Static is the test IP address for a known static lease.
 	testIPv6Static = netip.MustParseAddr("2001:db8::65")
 
+	// testIPv6Renewing is the test IP address for a lease that is about to be
+	// renewed.
+	testIPv6Renewing = netip.MustParseAddr("2001:db8::68")
+
 	// testIPv6OtherSubnet is the test IP address for a client on another
 	// subnet.
 	testIPv6OtherSubnet = netip.MustParseAddr(testAnotherRangeStartV6Str)
@@ -279,6 +303,11 @@ var (
 	// testExpiryDynamicLease is the test expiry time for a dynamic lease, not
 	// yet expired according to [testClock].
 	testExpiryDynamicLease = testCurrentTime.Add(testLeaseTTL)
+
+	// testExpiryRenewingLease is the test expiry time for a valid dynamic
+	// lease that expires earlier than a full lease TTL from now, i.e. one
+	// whose remaining lease time is less than [testLeaseTTL].
+	testExpiryRenewingLease = testCurrentTime.Add(time.Hour)
 
 	// testExpiryExpiredLease is the test expiry time for an expired lease
 	// according to [testClock].
@@ -313,6 +342,38 @@ var (
 		IsStatic: false,
 	}
 
+	// testLease4Renewing is a common valid dynamic DHCPv4 lease expiring
+	// earlier than a full lease TTL from now, see [testExpiryRenewingLease].
+	testLease4Renewing = &dhcpsvc.Lease{
+		IP:       testIPv4Renewing,
+		HWAddr:   testHWRenewing,
+		Expiry:   testExpiryRenewingLease,
+		Hostname: testLease4HostnameRenewing,
+		IsStatic: false,
+	}
+
+	// testLease4Renewed is [testLease4Renewing] with its expiry extended by a
+	// full [testLeaseTTL] from [testCurrentTime], as expected after a
+	// successful renewal.
+	testLease4Renewed = &dhcpsvc.Lease{
+		IP:       testIPv4Renewing,
+		HWAddr:   testHWRenewing,
+		Expiry:   testExpiryDynamicLease,
+		Hostname: testLease4HostnameRenewing,
+		IsStatic: false,
+	}
+
+	// testLease4ExpiredRenewed is [testLease4Expired] with its expiry extended
+	// by a full [testLeaseTTL] from [testCurrentTime], as expected after a
+	// successful renew or init-reboot of an expired lease.
+	testLease4ExpiredRenewed = &dhcpsvc.Lease{
+		IP:       testIPv4Expired,
+		HWAddr:   testHWExpired,
+		Expiry:   testExpiryExpiredLease,
+		Hostname: testLease4HostnameExpired,
+		IsStatic: false,
+	}
+
 	// testLease6Dynamic is a common valid dynamic DHCPv6 lease for tests.
 	testLease6Dynamic = &dhcpsvc.Lease{
 		IP:       testIPv6Dynamic,
@@ -340,13 +401,44 @@ var (
 		IsStatic: false,
 	}
 
+	// testLease6Renewing is a common valid dynamic DHCPv6 lease expiring
+	// earlier than full [testLeaseTTL] from [testCurrentTime].
+	testLease6Renewing = &dhcpsvc.Lease{
+		IP:       testIPv6Renewing,
+		HWAddr:   testHWRenewing,
+		Expiry:   testExpiryRenewingLease,
+		Hostname: testLease6HostnameRenewing,
+		IsStatic: false,
+	}
+
+	// testLease6Renewed is [testLease6Renewing] with its expiry extended by a
+	// full [testLeaseTTL] from [testCurrentTime], as expected after a
+	// successful renewal.
+	testLease6Renewed = &dhcpsvc.Lease{
+		IP:       testIPv6Renewing,
+		HWAddr:   testHWRenewing,
+		Expiry:   testExpiryDynamicLease,
+		Hostname: testLease6HostnameRenewing,
+		IsStatic: false,
+	}
+
 	// testLeases4 is a common set of leases for tests, containing only IPv4
 	// leases.
-	testLeases4 = []*dhcpsvc.Lease{testLease4Dynamic, testLease4Expired, testLease4Static}
+	testLeases4 = []*dhcpsvc.Lease{
+		testLease4Dynamic,
+		testLease4Expired,
+		testLease4Renewing,
+		testLease4Static,
+	}
 
 	// testLeases6 is a common set of leases for tests, containing only IPv6
 	// leases.
-	testLeases6 = []*dhcpsvc.Lease{testLease6Dynamic, testLease6Expired, testLease6Static}
+	testLeases6 = []*dhcpsvc.Lease{
+		testLease6Dynamic,
+		testLease6Expired,
+		testLease6Renewing,
+		testLease6Static,
+	}
 
 	// testLeases is a set of leases for tests, containing both IPv4 and IPv6
 	// leases.
@@ -408,6 +500,21 @@ func newTestDatabase(tb testing.TB) (db *testDatabase) {
 	}
 }
 
+// testAddressChecker is a [dhcpsvc.AddressChecker] stub with a customizable
+// IsAvailable method for tests.
+type testAddressChecker struct {
+	onIsAvailable func(ctx context.Context, ip netip.Addr) (ok bool, err error)
+}
+
+// type check
+var _ dhcpsvc.AddressChecker = (*testAddressChecker)(nil)
+
+// IsAvailable implements the [dhcpsvc.AddressChecker] interface for
+// *testAddressChecker.
+func (c *testAddressChecker) IsAvailable(ctx context.Context, ip netip.Addr) (ok bool, err error) {
+	return c.onIsAvailable(ctx, ip)
+}
+
 // newTestDHCPServer creates a new DHCPServer for testing.  It uses the default
 // values of config in case it's nil or some of its fields aren't set.
 func newTestDHCPServer(tb testing.TB, conf *dhcpsvc.Config) (srv *dhcpsvc.DHCPServer) {
@@ -421,10 +528,13 @@ func newTestDHCPServer(tb testing.TB, conf *dhcpsvc.Config) (srv *dhcpsvc.DHCPSe
 		conf.NetworkDeviceManager,
 		dhcpsvc.EmptyNetworkDeviceManager{},
 	)
+	conf.AddressChecker = cmp.Or[dhcpsvc.AddressChecker](
+		conf.AddressChecker,
+		dhcpsvc.EmptyAddressChecker{},
+	)
 	conf.Logger = cmp.Or(conf.Logger, testLogger)
 	conf.LocalDomainName = cmp.Or(conf.LocalDomainName, testLocalTLD)
 	conf.Database = cmp.Or[dhcpsvc.Database](conf.Database, dhcpsvc.EmptyDatabase{})
-	conf.ICMPTimeout = cmp.Or(conf.ICMPTimeout, testTimeout)
 	if conf.Interfaces == nil {
 		conf.Interfaces = testInterfaceConf
 	}
@@ -435,10 +545,15 @@ func newTestDHCPServer(tb testing.TB, conf *dhcpsvc.Config) (srv *dhcpsvc.DHCPSe
 	return srv
 }
 
-// startTestDHCPServer creates a new DHCPServer for testing and starts it,
-// adding a cleanup function to stop the server on test completion.
-func startTestDHCPServer(tb testing.TB, conf *dhcpsvc.Config) {
-	servicetest.RequireRun(tb, newTestDHCPServer(tb, conf), testTimeout)
+// startTestDHCPServer creates a new DHCPServer for testing, starts it, adding a
+// cleanup function to stop the server on test completion, and returns it.
+func startTestDHCPServer(tb testing.TB, conf *dhcpsvc.Config) (srv dhcpsvc.Interface) {
+	tb.Helper()
+
+	srv = newTestDHCPServer(tb, conf)
+	servicetest.RequireRun(tb, srv, testTimeout)
+
+	return srv
 }
 
 // newTestPacket creates a valid packet from ls using first as first layer

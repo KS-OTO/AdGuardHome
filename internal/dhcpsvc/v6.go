@@ -51,15 +51,7 @@ var (
 	AllDHCPServers = netip.MustParseAddr("ff05::1:3")
 )
 
-// v6PrefLen is the length of prefix to match ip against.
-const v6PrefLen = netutil.IPv6BitLen - 8
-
 // IPv6Config is the interface-specific configuration for DHCPv6.
-//
-// TODO(e.burkov):  DHCPv6 inherits the weird behavior of legacy implementation
-// where the allocated range constrained by the first address and the first
-// address with last byte set to 0xff.  Proper prefixes should be used instead,
-// so add RangeEnd and SubnetPrefix fields, and validate them.
 type IPv6Config struct {
 	// Clock is used to get the current time.  It should not be nil.
 	Clock timeutil.Clock
@@ -67,6 +59,17 @@ type IPv6Config struct {
 	// RangeStart is the first address in the range to assign to DHCP clients.
 	// It should be a valid IPv6 address.
 	RangeStart netip.Addr
+
+	// RangeEnd is the last address in the range to assign to DHCP clients.  It
+	// should be a valid IPv6 address greater than RangeStart according to
+	// [netip.Addr.Compare].
+	//
+	// TODO(e.burkov):  The current implementation only supports prefix up to 64
+	// bits.  Support longer ones.
+	RangeEnd netip.Addr
+
+	// SubnetPrefix is the on-link prefix.  It should be a valid IPv6 prefix.
+	SubnetPrefix netip.Prefix
 
 	// Options is the list of explicit DHCP options to send to clients.  The
 	// options with zero length are treated as deletions of the corresponding
@@ -105,11 +108,73 @@ func (c *IPv6Config) Validate() (err error) {
 		validate.Positive("lease duration", c.LeaseDuration),
 	}
 
-	if !c.RangeStart.Is6() {
+	errs = c.validateRange(errs)
+	errs = append(errs, validateOptions6(c.Options)...)
+
+	return errors.Join(errs...)
+}
+
+// validateRange validates the address range and the on-link prefix.
+func (c *IPv6Config) validateRange(orig []error) (errs []error) {
+	errs = orig
+
+	// TODO(e.burkov): Validate using [aghnet.IsIPv6].
+	startOK := c.RangeStart.Is6()
+	if !startOK {
 		errs = append(errs, fmt.Errorf("range start: %s: must be a valid ipv6", c.RangeStart))
 	}
 
-	return errors.Join(errs...)
+	endOK := c.RangeEnd.Is6()
+	if !endOK {
+		errs = append(errs, fmt.Errorf("range end: %s: must be a valid ipv6", c.RangeEnd))
+	}
+
+	prefixOK := isValidIPv6Prefix(c.SubnetPrefix)
+	if !prefixOK {
+		errs = append(
+			errs,
+			fmt.Errorf("subnet prefix: %s: must be a valid ipv6 prefix", c.SubnetPrefix),
+		)
+	}
+
+	if !startOK || !endOK || !prefixOK {
+		return errs
+	}
+
+	if c.RangeStart.Compare(c.RangeEnd) >= 0 {
+		errs = append(
+			errs,
+			fmt.Errorf(
+				"range end: %s: must be greater than range start %s",
+				c.RangeEnd,
+				c.RangeStart,
+			),
+		)
+	} else if !c.SubnetPrefix.Contains(c.RangeStart) {
+		errs = append(
+			errs,
+			fmt.Errorf("range start %s is not within %s", c.RangeStart, c.SubnetPrefix),
+		)
+	}
+
+	return errs
+}
+
+// isValidIPv6Prefix returns true if p is a valid IPv6 prefix.
+func isValidIPv6Prefix(p netip.Prefix) (ok bool) {
+	return p.IsValid() && p.Addr().Is6()
+}
+
+// validateOptions6 validates opts.
+func validateOptions6(opts layers.DHCPv6Options) (errs []error) {
+	for i, opt := range opts {
+		err := validateOption(uint16(opt.Code), opt.Data, int(opt.Length))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("options: at index: %d: %w", i, err))
+		}
+	}
+
+	return errs
 }
 
 // dhcpInterfaceV6 is a DHCP interface for IPv6 address family.
@@ -117,9 +182,6 @@ type dhcpInterfaceV6 struct {
 	// common is the common part of any network interface within the DHCP
 	// server.
 	common *netInterface
-
-	// clock is used to get the current time.
-	clock timeutil.Clock
 
 	// subnetPrefix is the network prefix of the interface's IPv6 subnet.  It is
 	// used for on-link address determination.
@@ -160,22 +222,23 @@ func (srv *DHCPServer) newDHCPInterfaceV6(
 	l *slog.Logger,
 	name string,
 	conf *IPv6Config,
-) (iface *dhcpInterfaceV6) {
+) (iface *dhcpInterfaceV6, err error) {
 	if !conf.Enabled {
 		l.DebugContext(ctx, "disabled")
 
-		return nil
+		return nil, nil
 	}
 
-	rangeEndData := conf.RangeStart.As16()
-	rangeEndData[15] = 0xff
-
-	addrSpace, _ := newIPRange(conf.RangeStart, netip.AddrFrom16(rangeEndData))
+	addrSpace, err := newIPRange(conf.RangeStart, conf.RangeEnd)
+	if err != nil {
+		// Don't wrap the error since it's informative enough as is.
+		return nil, err
+	}
 
 	iface = &dhcpInterfaceV6{
 		common: &netInterface{
 			logger:         l,
-			addressChecker: noopAddressChecker{},
+			addressChecker: srv.addrChecker,
 			leases:         map[macKey]*Lease{},
 			indexMu:        srv.leasesMu,
 			index:          srv.leases,
@@ -183,9 +246,9 @@ func (srv *DHCPServer) newDHCPInterfaceV6(
 			addrSpace:      addrSpace,
 			leasedOffsets:  newBitSet(),
 			leaseTTL:       conf.LeaseDuration,
+			clock:          conf.Clock,
 		},
-		clock:        conf.Clock,
-		subnetPrefix: netip.PrefixFrom(conf.RangeStart, v6PrefLen),
+		subnetPrefix: conf.SubnetPrefix,
 		// Recommended values for T1 and T2 are 0.5 and 0.8 times the shortest
 		// preferred lifetime of the addresses in the IA that the server is
 		// willing to extend, respectively.
@@ -200,7 +263,7 @@ func (srv *DHCPServer) newDHCPInterfaceV6(
 	}
 	iface.implicitOpts, iface.explicitOpts = conf.options(ctx, l)
 
-	return iface
+	return iface, nil
 }
 
 // dhcpInterfacesV6 is a slice of network interfaces of IPv6 address family.
@@ -390,54 +453,30 @@ func respond6(fd *frameData6, resp *layers.DHCPv6) (err error) {
 	return nil
 }
 
-// allocateForSolicit allocates a lease for the first IA_NA option in req and
-// returns it.  It returns a zero iaid if there is no IA_NA option, if the
-// option is malformed.  lease is nil if there is no address available for
-// leasing.  mac must be a valid MAC address according to [netutil.ValidateMAC],
-// req must be a valid DHCPv6 message of SOLICIT type, iface.common.indexMu
-// must be locked.
+// allocateForSolicit returns the lease of the client identified by mac, either
+// the already existing one or a newly allocated one.  It returns nil if there
+// is no address available for leasing.  mac must be a valid MAC address
+// according to [netutil.ValidateMAC], iface.common.indexMu must be locked.
 func (iface *dhcpInterfaceV6) allocateForSolicit(
 	ctx context.Context,
 	mac net.HardwareAddr,
-	req *layers.DHCPv6,
-) (lease *Lease, iaid uint32) {
+) (lease *Lease) {
 	l := iface.common.logger
 	key := macToKey(mac)
-	now := iface.clock.Now()
 
-	for i, reqOpt := range req.Options {
-		if reqOpt.Code != layers.DHCPv6OptIANA {
-			continue
-		}
-
-		var iana IANAOption
-		err := iana.UnmarshalBinary(reqOpt.Data)
-		if err != nil {
-			l.DebugContext(ctx, "malformed ia_na", "idx", i, slogutil.KeyError, err)
-
-			continue
-		}
-
-		// TODO(e.burkov):  Check if the IA actually requests any address.
-
-		var ok bool
-		if lease, ok = iface.common.leases[key]; ok {
-			return lease, iana.ID
-		}
-
-		lease, err = iface.common.allocateLease(ctx, mac, key, now)
-		if err != nil {
-			l.DebugContext(ctx, "no address available", "iaid", iana.ID, slogutil.KeyError, err)
-
-			continue
-		}
-
-		return lease, iana.ID
+	lease, ok := iface.common.leases[key]
+	if ok {
+		return lease
 	}
 
-	l.DebugContext(ctx, "no valid ia_na in solicit")
+	lease, err := iface.common.allocateLease(ctx, mac, key, iface.common.clock.Now())
+	if err != nil {
+		l.DebugContext(ctx, "no address available", slogutil.KeyError, err)
 
-	return nil, 0
+		return nil
+	}
+
+	return lease
 }
 
 // firstIANAAddr returns the IAID and the first address of the first valid
@@ -477,6 +516,29 @@ func (iface *dhcpInterfaceV6) firstIANAAddr(
 	return 0, netip.Addr{}
 }
 
+// leaseForIANAAddr returns the IAID and the lease binding for the first IA_NA
+// option with an address in req.  If ok is true but the returned lease is nil,
+// there is no binding for the client and the address.  req must be a valid
+// DHCPv6 request, mac must be a valid MAC address according to
+// [netutil.ValidateMAC].  iface.common.indexMu must be locked.
+func (iface *dhcpInterfaceV6) leaseForIANAAddr(
+	ctx context.Context,
+	req *layers.DHCPv6,
+	mac net.HardwareAddr,
+) (iaid uint32, lease *Lease, ok bool) {
+	iaid, ip := iface.firstIANAAddr(ctx, req)
+	if ip == (netip.Addr{}) {
+		return 0, nil, false
+	}
+
+	lease, hasLease := iface.common.leases[macToKey(mac)]
+	if !hasLease || lease.IP != ip {
+		return iaid, nil, true
+	}
+
+	return iaid, lease, true
+}
+
 // firstIANA returns the first valid IA_NA option in req.  It returns false if
 // there is no such option.  req must not be nil.
 func (iface *dhcpInterfaceV6) firstIANA(
@@ -505,10 +567,12 @@ func (iface *dhcpInterfaceV6) firstIANA(
 }
 
 // confirmAddrsOnLink checks whether every address in every IA_NA option of req
-// is appropriate for the link, i.e., lies within iface.subnetPrefix.  It
-// returns true in hasAddrs if at least one address was found across all IA_NA
-// options.  If all addresses are on-link, allOnLink is true.  req must be a
-// valid DHCPv6 message of CONFIRM type.
+// is appropriate for the link, i.e., lies within iface.subnetPrefix.  Note that
+// an address is not required to be within the lease range, nor to be assigned
+// by this server, to be appropriate for the link.  It returns true in hasAddrs
+// if at least one address was found across all IA_NA options.  If all addresses
+// are on-link, allOnLink is true.  req must be a valid DHCPv6 message of
+// CONFIRM type.
 //
 // See RFC 9915 Section 18.3.3.
 func (iface *dhcpInterfaceV6) confirmAddrsOnLink(
@@ -532,7 +596,7 @@ func (iface *dhcpInterfaceV6) confirmAddrsOnLink(
 
 		for _, addr := range iana.Nested {
 			hasAddrs = true
-			if !iface.common.addrSpace.contains(addr.Addr) {
+			if !iface.subnetPrefix.Contains(addr.Addr) {
 				return false, true
 			}
 		}
@@ -542,10 +606,13 @@ func (iface *dhcpInterfaceV6) confirmAddrsOnLink(
 }
 
 // newSolicitRespOpts returns the common option list for Advertise and
-// rapid-commit Reply responses to a Solicit request.  Nil lease creates an
-// option with Status Code NoAddrsAvail.  rapidCommit defines whether the
+// rapid-commit Reply responses to a Solicit request.  If lease is nil, it
+// creates an IA_NA option with no addresses and the encapsulated Status Code
+// [layers.DHCPv6StatusCodeNoAddrsAvail].  rapidCommit defines whether the
 // response should include the Rapid Commit option.  fd, req, and cliID must not
 // be nil.
+//
+// See RFC 9915 Section 18.3.9.
 func (iface *dhcpInterfaceV6) newSolicitRespOpts(
 	fd *frameData6,
 	req *layers.DHCPv6,
@@ -557,13 +624,13 @@ func (iface *dhcpInterfaceV6) newSolicitRespOpts(
 	opts = append(opts, layers.NewDHCPv6Option(layers.DHCPv6OptServerID, fd.duidData))
 	opts = append(opts, layers.NewDHCPv6Option(layers.DHCPv6OptClientID, cliID.Encode()))
 
-	// For Solicit without IA_NA options, respond with safe Advertise with no
-	// IA_NA options and Status Code NoAddrsAvail.
-	if lease == nil {
-		opts = append(opts, newStatusCodeOption(layers.DHCPv6StatusCodeNoAddrsAvail))
-	} else {
-		opts = append(opts, iface.iaNAFromLease(lease, iaid))
-	}
+	// If the server will not assign any addresses to an IA_NA in subsequent
+	// Request messages from the client, the server MUST include the IA option
+	// in the Advertise message with no addresses in that IA and a Status Code
+	// option encapsulated in the IA option containing status code NoAddrsAvail.
+	//
+	// See RFC 9915 Section 18.3.9.
+	opts = append(opts, iface.iaNAFromLease(lease, iaid))
 
 	// The server preference value MUST default to 0 unless otherwise configured
 	// by the server administrator.
@@ -637,11 +704,12 @@ func (iface *dhcpInterfaceV6) newConfirmRespOpts(
 }
 
 // newUpdateRespOpts returns the common option list for Reply responses to
-// RENEW, REBIND, and RELEASE messages.  fd, req, and cliID must not be nil.
-// iana must be a valid IA_NA option, or have a zero code if the response should
-// not include one.
+// RENEW, REBIND, RELEASE, and DECLINE messages.  fd, req, and cliID must not be
+// nil.  iana is the IA_NA option to include in the response, or a zero-value
+// option if the response should not contain one.  extra are additional options
+// to include in the response before iana, e.g. a top-level Status Code option.
 //
-// See RFC 9915 Section 18.3.4.
+// See RFC 9915 Sections 18.3.4, 18.3.5, 18.3.7, and 18.3.8.
 //
 // TODO(e.burkov):  DRY with other options builders
 //
@@ -651,13 +719,19 @@ func (iface *dhcpInterfaceV6) newUpdateRespOpts(
 	req *layers.DHCPv6,
 	cliID *layers.DHCPv6DUID,
 	iana layers.DHCPv6Option,
+	extra ...layers.DHCPv6Option,
 ) (opts layers.DHCPv6Options) {
 	opts = append(opts, layers.NewDHCPv6Option(layers.DHCPv6OptServerID, fd.duidData))
 	opts = append(opts, layers.NewDHCPv6Option(layers.DHCPv6OptClientID, cliID.Encode()))
 
+	// A zero-code option is used as a sentinel for "no IA_NA in the response".
+	// The IAID is client-controlled and may legitimately be zero, so a
+	// zero-value [IANAOption] cannot be used for that purpose.
 	if iana.Code != 0 {
 		opts = append(opts, iana)
 	}
+
+	opts = append(opts, extra...)
 
 	// The server preference value MUST default to 0 unless otherwise configured
 	// by the server administrator.
@@ -669,11 +743,12 @@ func (iface *dhcpInterfaceV6) newUpdateRespOpts(
 	return iface.appendRequestedOptions(opts, req)
 }
 
-// newNoBindingRespOpts returns the option list for a Reply to a RENEW or REBIND
-// message when the server has no binding for the client.  fd, req, and cliID
-// must not be nil.  iaid must not be zero.
+// newNoBindingRespOpts returns the option list for a Reply to a RENEW, REBIND,
+// RELEASE, or DECLINE message when the server has no binding for the client.
+// fd, req, and cliID must not be nil.  iaid is the client-controlled IAID from
+// the request, which may be zero.
 //
-// See RFC 9915 Section 18.3.4 and 18.3.5.
+// See RFC 9915 Sections 18.3.4, 18.3.5, 18.3.7, and 18.3.8.
 func (iface *dhcpInterfaceV6) newNoBindingRespOpts(
 	fd *frameData6,
 	req *layers.DHCPv6,
@@ -683,6 +758,25 @@ func (iface *dhcpInterfaceV6) newNoBindingRespOpts(
 	respIANA := newIANAWithStatus(iaid, layers.DHCPv6StatusCodeNoBinding)
 
 	return iface.newUpdateRespOpts(fd, req, cliID, respIANA)
+}
+
+// newSuccessRespOpts returns the option list for a Reply to a RELEASE or a
+// DECLINE message which the server has processed successfully.  The Reply
+// carries the top-level Status Code option with the value Success and, if iana
+// is a valid IA_NA option, that IA_NA option with no addresses, since the
+// binding of the client is not valid anymore.  fd, req, and cliID must not be
+// nil.
+//
+// See RFC 9915 Sections 18.3.7 and 18.3.8.
+func (iface *dhcpInterfaceV6) newSuccessRespOpts(
+	fd *frameData6,
+	req *layers.DHCPv6,
+	cliID *layers.DHCPv6DUID,
+	iana layers.DHCPv6Option,
+) (opts layers.DHCPv6Options) {
+	status := newStatusCodeOption(layers.DHCPv6StatusCodeSuccess)
+
+	return iface.newUpdateRespOpts(fd, req, cliID, iana, status)
 }
 
 // newInfoRespOpts returns the option list for a Reply to an INFORMATION-REQUEST
@@ -710,7 +804,9 @@ func (iface *dhcpInterfaceV6) newInfoRespOpts(
 // iaNAFromLease returns an IA_NA option with a single IA Address sub-option
 // corresponding to lease and with the given iaid.  The T1 and T2 values are set
 // according to iface.t1 and iface.t2.  If lease is nil, it returns an IA_NA
-// option with the Status Code [layers.NoAddrsAvail].  iaid must not be zero.
+// option with no addresses and the encapsulated Status Code
+// [layers.DHCPv6StatusCodeNoAddrsAvail].  iaid is the client-controlled IAID
+// from the request, which may be zero.
 func (iface *dhcpInterfaceV6) iaNAFromLease(lease *Lease, iaid uint32) (iana layers.DHCPv6Option) {
 	if lease == nil {
 		return newIANAWithStatus(iaid, layers.DHCPv6StatusCodeNoAddrsAvail)
@@ -733,8 +829,8 @@ func (iface *dhcpInterfaceV6) iaNAFromLease(lease *Lease, iaid uint32) (iana lay
 // ianaForRequest returns the IANA filled with committed lease data for req.  It
 // reuses an already reserved lease for the client when possible, or allocates
 // and commits the new address.  req must be a valid DHCPv6 message of type
-// REQUEST, iaid must not be zero, and mac must be a valid MAC address according
-// to [netutil.ValidateMAC].  iface.common.indexMu must be locked.
+// REQUEST, and mac must be a valid MAC address according to
+// [netutil.ValidateMAC].  iface.common.indexMu must be locked.
 func (iface *dhcpInterfaceV6) ianaForRequest(
 	ctx context.Context,
 	req *layers.DHCPv6,
@@ -747,13 +843,18 @@ func (iface *dhcpInterfaceV6) ianaForRequest(
 	lease, ok := iface.common.leases[key]
 	if !ok {
 		var err error
-		lease, err = iface.common.allocateLease(ctx, mac, key, iface.clock.Now())
+		lease, err = iface.common.allocateLease(ctx, mac, key, iface.common.clock.Now())
 		if err != nil {
 			l.ErrorContext(ctx, "allocating lease", slogutil.KeyError, err)
 
 			return newIANAWithStatus(iaid, layers.DHCPv6StatusCodeNoAddrsAvail)
 		}
-	} else if err := iface.commit(ctx, req, lease); err != nil {
+	}
+
+	// A Request may come without a preceding Solicit, so commit the lease to
+	// make it visible to the lease index and the database.
+	err := iface.commit(ctx, req, lease)
+	if err != nil {
 		l.WarnContext(ctx, "committing lease", slogutil.KeyError, err)
 
 		// Don't wrap the error, because it's informative enough as is.
@@ -765,7 +866,8 @@ func (iface *dhcpInterfaceV6) ianaForRequest(
 
 // ianaForUpdate returns the IANA filled with committed lease data for req.  It
 // reuses an already reserved lease for the client, if it exists.  req must be a
-// valid DHCPv6 message of type RENEW or REBIND, iaid must not be zero, and mac
+// valid DHCPv6 message of type RENEW or REBIND, reqIANA must not be nil and its
+// ID is the client-controlled IAID from the request and may be zero, and mac
 // must be a valid MAC address according to [netutil.ValidateMAC].
 // iface.common.indexMu must be locked.
 func (iface *dhcpInterfaceV6) ianaForUpdate(
@@ -806,10 +908,10 @@ func (iface *dhcpInterfaceV6) ianaForUpdate(
 }
 
 // commit updates the lease allocated previously via a SOLICIT, or during
-// handling the Rapid Commit option, assigning a hostname according to req.  It
-// deallocates the lease if the one fails to be committed.  lease must be
-// non-nil and allocated for the client corresponding to req,
-// iface.common.indexMu mutex must be locked.
+// handling the Rapid Commit option, assigning a hostname according to req and
+// extending the expiry of a dynamic lease.  It deallocates the lease if the one
+// fails to be committed.  lease must be non-nil and allocated for the client
+// corresponding to req, iface.common.indexMu mutex must be locked.
 func (iface *dhcpInterfaceV6) commit(
 	ctx context.Context,
 	req *layers.DHCPv6,
@@ -829,11 +931,12 @@ func (iface *dhcpInterfaceV6) commit(
 		l.DebugContext(ctx, "updated lease hostname", "hostname", hostname, "ip", lease.IP)
 	}
 
-	if now := iface.clock.Now(); lease.isExpiredAt(now) {
-		lease.updateExpiry(now, iface.common.leaseTTL)
-
-		l.DebugContext(ctx, "updated lease expiry", "expires", lease.Expiry, "ip", lease.IP)
-	}
+	// Every successful commit extends the lifetimes of the addresses of a
+	// dynamic lease, in particular, on receiving the RENEW and REBIND messages.
+	// Static leases have no expiry.
+	//
+	// See RFC 9915 Sections 18.3.4 and 18.3.5.
+	lease.setExpiry(iface.common.clock.Now().Add(iface.common.leaseTTL))
 
 	err = iface.common.index.update(ctx, lease, iface.common)
 	if err != nil {

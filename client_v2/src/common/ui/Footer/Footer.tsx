@@ -87,7 +87,9 @@ export const Footer = () => {
 
                     <Show when={dashboardState.dnsVersion}>
                         <Show
-                            when={dashboardState.checkUpdateFlag}
+                            when={
+                                dashboardState.checkUpdateFlag || dashboardState.versionCheckFailed
+                            }
                             fallback={<div class={s.version}>{versionLabel()}</div>}
                         >
                             <button
@@ -99,10 +101,7 @@ export const Footer = () => {
                                 onClick={() => getVersion(true)}
                             >
                                 {versionLabel()}
-                                <Icon
-                                    icon={dashboardState.processingVersion ? 'loader' : 'refresh'}
-                                    color="green"
-                                />
+                                <Icon icon="refresh" color="green" />
                             </button>
                         </Show>
                     </Show>
