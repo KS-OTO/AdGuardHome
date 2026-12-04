@@ -46,4 +46,7 @@ coverage.txt
 node_modules/
 tmp/
 
+# 本地部署资料：服务器凭据与生产配置，禁止提交。
+/docs/
+
 !/build/gitkeep
